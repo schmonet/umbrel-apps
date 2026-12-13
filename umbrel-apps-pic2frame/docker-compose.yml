@@ -1,0 +1,25 @@
+services:
+  scheduler:
+    # Stock Python image (bookworm ships tzdata, needed for TZ), pinned by its multi-arch digest.
+    # The script comes from this app folder; the dependencies are installed into data/venv
+    # on first start (see entrypoint.sh).
+    image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+    container_name: pic2frame
+    restart: unless-stopped
+    stop_grace_period: 30s
+    # Host networking: the FRITZ!Box share is only reachable over IPv6, and Docker's default
+    # bridge has no IPv6. The status page listens directly on the port from umbrel-app.yml.
+    network_mode: host
+    user: "1000:1000"
+    environment:
+      TZ: Europe/Berlin
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      HOME: /data
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
+      - ${APP_DATA_DIR}/entrypoint.sh:/app/entrypoint.sh:ro
+      - ${APP_DATA_DIR}/frame_scheduler.py:/app/frame_scheduler.py:ro
+      - ${APP_DATA_DIR}/requirements.txt:/app/requirements.txt:ro
+      - ${APP_DATA_DIR}/config.example.toml:/app/config.example.toml:ro
+    entrypoint: ["sh", "/app/entrypoint.sh"]

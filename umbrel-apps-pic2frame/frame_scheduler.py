@@ -1,0 +1,711 @@
+"""pic2frame Art Mode scheduler for Samsung The Frame.
+
+Keeps the photos of the current season on the TV and lets the TV's own shuffle slideshow
+show only the current day or night group:
+
+  * Season set: every photo of the current season's groups (day + night) is uploaded to
+    "My Photos" (with matte "none"); photos this service uploaded earlier that no longer
+    belong to the season are deleted.
+  * Day/night: the photos of the current group are marked as favourites (MY-C0004), all
+    others are unmarked, and the TV's slideshow is set to shuffle over the favourites.
+
+The photos are read from an SMB share (e.g. a USB stick on the FRITZ!Box) or a local folder,
+one subfolder per category. Whatever JPGs are there are used as they are (mat or window
+style is decided by which files are put on the share). A changed file (size or mtime) is
+uploaded again and its old copy deleted.
+
+Safety rules:
+  * The TV is never woken. When it is off or in deep standby it refuses connections; the
+    service just tries again later. Nothing is changed while the TV is not in Art Mode.
+  * If the share cannot be reached, the last listing is used: day/night switching keeps
+    working, but nothing is uploaded or deleted. A missing category folder is treated the
+    same way (its photos stay on the TV), so an unmounted stick never empties the TV.
+  * Files that are still being copied (mtime younger than photos.min_age_minutes, or size or
+    mtime changed since the last pass) are not uploaded yet.
+  * A file that fails to upload repeatedly is skipped until it changes.
+  * Only photos uploaded by this service are managed (tracked in the state file). Photos put
+    on the TV in other ways (USB, SmartThings) are left alone unless
+    sync.delete_unmanaged = true; then they are deleted first, to free storage.
+
+Usage:
+    python frame_scheduler.py --config /data/config.toml                 # run forever (service)
+    python frame_scheduler.py --config /data/config.toml --status        # schedule + share listing, no TV
+    python frame_scheduler.py --config /data/config.toml --once --dry-run  # show plan, change nothing
+    python frame_scheduler.py --config /data/config.toml --once          # one sync pass
+    python frame_scheduler.py --config /data/config.toml --pair          # pair once (confirm on the TV)
+"""
+
+import argparse
+import collections
+import json
+import logging
+import math
+import random
+import signal
+import sys
+import threading
+import time
+import tomllib
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+log = logging.getLogger("frame_scheduler")
+
+MY_PHOTOS = "MY-C0002"
+FAVOURITES = "MY-C0004"
+PHOTO_EXTS = {".jpg", ".jpeg", ".png"}
+SEASONS = ("spring", "summer", "autumn", "winter")
+
+
+# --------------------------------------------------------------------------- schedule
+
+def sun_event(day, lat, lon, rising):
+    """Sunrise/sunset (UTC datetime) with the 'Almanac for Computers' algorithm (+-2 min).
+    Returns None when the sun does not rise/set that day (polar regions)."""
+    n = day.timetuple().tm_yday
+    lng_hour = lon / 15.0
+    t = n + ((6 if rising else 18) - lng_hour) / 24.0
+    m = 0.9856 * t - 3.289
+    l = (m + 1.916 * math.sin(math.radians(m)) + 0.020 * math.sin(math.radians(2 * m)) + 282.634) % 360
+    ra = math.degrees(math.atan(0.91764 * math.tan(math.radians(l)))) % 360
+    ra = (ra + (math.floor(l / 90) * 90 - math.floor(ra / 90) * 90)) / 15.0
+    sin_dec = 0.39782 * math.sin(math.radians(l))
+    cos_dec = math.cos(math.asin(sin_dec))
+    cos_h = ((math.cos(math.radians(90.833)) - sin_dec * math.sin(math.radians(lat)))
+             / (cos_dec * math.cos(math.radians(lat))))
+    if not -1.0 <= cos_h <= 1.0:
+        return None
+    h = (360 - math.degrees(math.acos(cos_h)) if rising else math.degrees(math.acos(cos_h))) / 15.0
+    ut = (h + ra - 0.06571 * t - 6.622 - lng_hour) % 24
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(hours=ut)
+
+
+def resolve_time(spec, day, sched):
+    """'07:30', 'sunrise', 'sunset', 'sunrise+30', 'sunset-15' (minutes) -> local naive datetime."""
+    spec = spec.strip().lower()
+    for event in ("sunrise", "sunset"):
+        if spec.startswith(event):
+            offset = int(spec[len(event):] or 0)
+            if "latitude" not in sched or "longitude" not in sched:
+                raise SystemExit(f"schedule uses '{event}' but latitude/longitude are not set")
+            utc = sun_event(day, sched["latitude"], sched["longitude"], event == "sunrise")
+            if utc is None:  # no sunrise/sunset that day: fall back to 06:00 / 18:00
+                return datetime(day.year, day.month, day.day, 6 if event == "sunrise" else 18) + timedelta(minutes=offset)
+            local = utc.astimezone().replace(tzinfo=None)
+            return local + timedelta(minutes=offset)
+    hh, mm = spec.split(":")
+    return datetime(day.year, day.month, day.day, int(hh), int(mm))
+
+
+def current_daypart(now, sched):
+    day_start = resolve_time(sched.get("day_start", "07:00"), now.date(), sched)
+    night_start = resolve_time(sched.get("night_start", "19:00"), now.date(), sched)
+    return "day" if day_start <= now < night_start else "night"
+
+
+def current_season(today, seasons):
+    """Season whose start date (MM-DD) is the latest one on or before today (wrapping the year)."""
+    starts = []
+    for name in SEASONS:
+        if name in seasons:
+            mm, dd = (int(x) for x in seasons[name].split("-"))
+            for year in (today.year - 1, today.year):
+                starts.append((date(year, mm, dd), name))
+    past = [s for s in starts if s[0] <= today]
+    return max(past)
+
+
+# --------------------------------------------------------------------------- photo sources
+
+class SourceUnavailable(Exception):
+    pass
+
+
+def is_photo(name):
+    # Skips hidden files and macOS AppleDouble stubs ("._x.jpg").
+    return not name.startswith(".") and Path(name).suffix.lower() in PHOTO_EXTS
+
+
+def in_folder(rel, folder):
+    return rel.startswith(folder.strip("/") + "/")
+
+
+class LocalSource:
+    """Photos in a local (or mounted) folder."""
+
+    def __init__(self, pcfg):
+        self.root = Path(pcfg.get("root", "/photos"))
+
+    def __str__(self):
+        return str(self.root)
+
+    def open(self):
+        if not self.root.is_dir():
+            raise SourceUnavailable(f"{self.root} is not a folder")
+
+    def close(self):
+        pass
+
+    def list(self, folder):
+        """{relative path: (size, mtime)} of the photos below folder, or None if it is missing."""
+        top = self.root / folder
+        if not top.is_dir():
+            return None
+        out = {}
+        for p in top.rglob("*"):
+            if p.is_file() and is_photo(p.name):
+                st = p.stat()
+                out[p.relative_to(self.root).as_posix()] = (st.st_size, int(st.st_mtime))
+        return out
+
+    def read(self, rel):
+        return (self.root / rel).read_bytes()
+
+
+class SmbSource:
+    """Photos on an SMB2/3 share, read with smbprotocol (no mount on the host needed)."""
+
+    def __init__(self, pcfg):
+        import smbclient
+        self.smb = smbclient
+        self.server = pcfg["server"]
+        self.port = int(pcfg.get("port", 445))
+        self.username = pcfg.get("username")
+        self.password_file = pcfg.get("password_file")
+        self.timeout = int(pcfg.get("timeout", 30))
+        parts = [pcfg["share"]] + [p for p in str(pcfg.get("path", "")).replace("\\", "/").split("/") if p]
+        self.base = "\\\\" + self.server + "".join("\\" + p for p in parts)
+
+    def __str__(self):
+        return self.base
+
+    def _unc(self, rel):
+        return self.base + "".join("\\" + p for p in rel.split("/") if p)
+
+    def open(self):
+        password = None
+        if self.password_file:
+            try:
+                password = Path(self.password_file).read_text(encoding="utf-8").strip()
+            except OSError as e:
+                raise SourceUnavailable(f"cannot read password file: {e}") from e
+        try:
+            self.smb.register_session(self.server, username=self.username, password=password,
+                                      port=self.port, connection_timeout=self.timeout)
+            if not self.smb.path.isdir(self.base):
+                raise SourceUnavailable(f"{self.base} not found (stick not mounted?)")
+        except SourceUnavailable:
+            self.close()
+            raise
+        except Exception as e:
+            self.close()
+            raise SourceUnavailable(f"{type(e).__name__}: {e}") from e
+
+    def close(self):
+        # A fresh connection each pass survives router restarts and stick re-mounts.
+        try:
+            self.smb.reset_connection_cache()
+        except Exception:
+            pass
+
+    def list(self, folder):
+        top = self._unc(folder)
+        if not self.smb.path.isdir(top):
+            return None
+        out = {}
+        stack = [(top, folder.strip("/"))]
+        while stack:
+            unc, rel = stack.pop()
+            for e in self.smb.scandir(unc):
+                if e.is_dir():
+                    if not e.name.startswith("."):
+                        stack.append((unc + "\\" + e.name, f"{rel}/{e.name}"))
+                elif e.is_file() and is_photo(e.name):
+                    st = e.stat()
+                    out[f"{rel}/{e.name}"] = (st.st_size, int(st.st_mtime))
+        return out
+
+    def read(self, rel):
+        with self.smb.open_file(self._unc(rel), mode="rb") as f:
+            return f.read()
+
+
+def make_source(pcfg):
+    kind = pcfg.get("source", "local")
+    if kind == "smb":
+        return SmbSource(pcfg)
+    if kind == "local":
+        return LocalSource(pcfg)
+    raise SystemExit(f"unknown photos.source {kind!r} (use 'smb' or 'local')")
+
+
+# --------------------------------------------------------------------------- photo selection
+
+def group_folders(cfg, season):
+    group = cfg["groups"].get(season)
+    if not group:
+        raise SystemExit(f"no [groups.{season}] in config")
+    return sorted(set(group.get("day", [])) | set(group.get("night", [])))
+
+
+def scan(source, folders, previous):
+    """List the folders. Returns (catalog {rel: (size, mtime)}, offline folders, source online?).
+    Folders that cannot be listed keep their entries from the previous catalog."""
+    online = True
+    try:
+        source.open()
+    except SourceUnavailable as e:
+        log.warning("photo source %s not available (%s) - using the last listing, no uploads or deletes",
+                    source, e)
+        online = False
+    catalog, offline = {}, set()
+    for folder in folders:
+        entries = None
+        if online:
+            try:
+                entries = source.list(folder)
+                if entries is None:
+                    log.warning("folder %s not found on %s - its photos stay on the TV", folder, source)
+            except Exception as e:
+                log.warning("cannot list %s: %s: %s - its photos stay on the TV", folder, type(e).__name__, e)
+        if entries is None:
+            offline.add(folder)
+            entries = {rel: tuple(v) for rel, v in previous.items() if in_folder(rel, folder)}
+        catalog.update(entries)
+    return catalog, offline, online
+
+
+def desired_photos(cfg, season, season_start, catalog):
+    """{daypart: [relative paths]} for the season, with optional per-daypart limit."""
+    group = cfg["groups"][season]
+    result = {}
+    for part in ("day", "night"):
+        files = sorted({rel for rel in catalog for folder in group.get(part, []) if in_folder(rel, folder)})
+        limit = group.get("limit")
+        if limit and len(files) > limit:
+            # Same selection for the whole season, a different one next year.
+            files = sorted(random.Random(f"{season}-{season_start.isoformat()}-{part}").sample(files, limit))
+        result[part] = files
+    return result
+
+
+# --------------------------------------------------------------------------- state
+
+class State:
+    """Persistent service state (JSON):
+      uploads        {relative path: {cid, size, mtime}} - photos this service put on the TV
+      pending_delete [cid] - replaced uploads still to be deleted on the TV
+      catalog        {relative path: [size, mtime]} - last listing of the season's folders
+      failures       {relative path: {count, size, mtime, error}} - failed uploads
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        data = {}
+        if self.path.exists():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        self.uploads = data.get("uploads", {})
+        self.pending_delete = data.get("pending_delete", [])
+        self.catalog = data.get("catalog", {})
+        self.failures = data.get("failures", {})
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"uploads": self.uploads, "pending_delete": self.pending_delete,
+                                   "catalog": self.catalog, "failures": self.failures}, indent=1),
+                       encoding="utf-8")
+        tmp.replace(self.path)
+
+    def managed_cids(self):
+        return {v["cid"] for v in self.uploads.values()} | set(self.pending_delete)
+
+
+# --------------------------------------------------------------------------- TV
+
+class TVGone(Exception):
+    pass
+
+
+class TV:
+    """Thin wrapper around samsungtvws' art API with reconnect-and-retry."""
+
+    def __init__(self, tv_cfg):
+        from samsungtvws import SamsungTVWS
+        self.host = tv_cfg["host"]
+        self._factory = lambda: SamsungTVWS(
+            tv_cfg["host"], port=8002, token_file=tv_cfg.get("token_file", "/data/frame_token.txt"),
+            timeout=tv_cfg.get("timeout", 30), name=tv_cfg.get("client_name", "pic2frame")).art()
+        self.art = None
+
+    def call(self, method, *args, retries=2, **kwargs):
+        for attempt in range(retries + 1):
+            try:
+                if self.art is None:
+                    self.art = self._factory()
+                return getattr(self.art, method)(*args, **kwargs)
+            except Exception:
+                self.close()
+                if attempt == retries:
+                    raise
+                time.sleep(2 * (attempt + 1))
+
+    def close(self):
+        if self.art is not None:
+            try:
+                self.art.close()
+            except Exception:
+                pass
+        self.art = None
+
+
+def tv_reachable(host, port=8001, timeout=3):
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------- sync
+
+def delete_cids(tv, cids):
+    for i in range(0, len(cids), 20):
+        tv.call("delete_list", cids[i:i + 20])
+
+
+def upload_files(tv, source, state, rels, catalog, max_failures):
+    """Upload rels one by one. A failing file is counted in state.failures and skipped;
+    TVGone is raised when the TV went away, RuntimeError after 3 failures in a row."""
+    in_a_row = 0
+    for i, rel in enumerate(rels, 1):
+        size, mtime = catalog[rel]
+        try:
+            data = source.read(rel)
+            if len(data) != size:
+                raise OSError(f"read {len(data)} bytes, listed {size} (file changing?)")
+            ext = Path(rel).suffix.lstrip(".").lower()
+            # file_type must be given: upload() only derives it from str paths, not bytes.
+            cid = tv.call("upload", data, matte="none", portrait_matte="none",
+                          file_type="jpg" if ext == "jpeg" else ext, retries=1)
+        except Exception as e:
+            if not tv_reachable(tv.host):
+                raise TVGone("TV went away during upload") from e
+            f = state.failures.get(rel, {})
+            count = f.get("count", 0) + 1 if (f.get("size"), f.get("mtime")) == (size, mtime) else 1
+            state.failures[rel] = {"count": count, "size": size, "mtime": mtime,
+                                   "error": f"{type(e).__name__}: {e}"[:200]}
+            state.save()
+            log.warning("  upload failed (%d/%d): %s: %s: %s", count, max_failures, rel, type(e).__name__, e)
+            in_a_row += 1
+            if in_a_row >= 3:
+                raise RuntimeError("3 uploads failed in a row") from e
+            continue
+        in_a_row = 0
+        state.failures.pop(rel, None)
+        state.uploads[rel] = {"cid": cid, "size": size, "mtime": mtime}
+        state.save()  # resumable after any disconnect
+        if i % 25 == 0 or i == len(rels):
+            log.info("  uploaded %d/%d", i, len(rels))
+
+
+def set_favourites_and_slideshow(cfg, tv, state, current_rels):
+    want_favs = {state.uploads[rel]["cid"] for rel in current_rels if rel in state.uploads}
+    if not want_favs:
+        log.info("no photos of the current group on the TV yet - favourites unchanged")
+        return
+    favs = {p["content_id"] for p in tv.call("available", FAVOURITES)}
+    fav_on, fav_off = want_favs - favs, favs - want_favs
+    if fav_on or fav_off:
+        log.info("favourites: %d on, %d off (target %d)", len(fav_on), len(fav_off), len(want_favs))
+    for cid in sorted(fav_off):
+        tv.call("set_favourite", cid, "off")
+    for cid in sorted(fav_on):
+        tv.call("set_favourite", cid, "on")
+
+    minutes = int(cfg["schedule"].get("slideshow_minutes", 10))
+    rot = tv.call("get_auto_rotation_status")
+    if (rot.get("category_id") != FAVOURITES or rot.get("value") != str(minutes)
+            or rot.get("type") != "shuffleslideshow"):
+        log.info("slideshow: shuffle every %d min over favourites", minutes)
+        tv.call("set_auto_rotation_status", duration=minutes, type=True, category_id=FAVOURITES)
+
+
+def sync(cfg, state, source, dry_run=False, now=None):
+    now = now or datetime.now()
+    sched, scfg = cfg["schedule"], cfg["sync"]
+    season_start, season = current_season(now.date(), cfg["seasons"])
+    part = current_daypart(now, sched)
+    host = cfg["tv"]["host"]
+
+    token_file = Path(cfg["tv"].get("token_file", "/data/frame_token.txt"))
+    if not token_file.exists() or token_file.stat().st_size == 0:
+        # Connecting without a token would show an "Allow" prompt on the TV at every pass.
+        log.warning("not paired with the TV yet (no %s) - run --pair once", token_file)
+        return False
+
+    # Check the TV first, so an idle TV costs no share access.
+    if not tv_reachable(host):
+        log.info("TV %s not reachable (off or deep standby) - will retry", host)
+        return False
+
+    catalog, offline, online = scan(source, group_folders(cfg, season), state.catalog)
+    previous = state.catalog
+    if not dry_run:
+        state.catalog = {rel: list(v) for rel, v in catalog.items()}
+
+    want = desired_photos(cfg, season, season_start, catalog)
+    season_files = sorted(set(want["day"]) | set(want["night"]))
+    log.info("season %s (since %s), %s: %d day + %d night photo(s)%s",
+             season, season_start, part, len(want["day"]), len(want["night"]),
+             f", missing folders: {', '.join(sorted(offline))}" if offline and online else "")
+
+    def protected(rel):  # its folder could not be listed: never delete or replace it
+        return not online or any(in_folder(rel, f) for f in offline)
+
+    # Not uploaded yet: still being copied (too young, or changed since the last pass).
+    min_age = float(cfg["photos"].get("min_age_minutes", 10)) * 60
+    now_ts = time.time()
+    unsettled = {rel for rel, (size, mtime) in catalog.items()
+                 if mtime > now_ts - min_age
+                 or (rel in previous and tuple(previous[rel]) != (size, mtime))}
+
+    tv = TV(cfg["tv"])
+    try:
+        if scfg.get("only_in_art_mode", True):
+            mode = tv.call("get_artmode")
+            if mode != "on":
+                log.info("TV is not in Art Mode (%s) - nothing changed", mode)
+                return False
+
+        on_tv = {p["content_id"] for p in tv.call("available", MY_PHOTOS)}
+
+        # Forget uploads the user deleted on the TV; replace files that changed on the share.
+        state.pending_delete = [cid for cid in state.pending_delete if cid in on_tv]
+        replaced = 0
+        for rel, info in list(state.uploads.items()):
+            if info["cid"] not in on_tv:
+                del state.uploads[rel]
+            elif (rel in catalog and rel not in unsettled and not protected(rel)
+                  and tuple(catalog[rel]) != (info["size"], info["mtime"])):
+                replaced += 1
+                if not dry_run:
+                    state.pending_delete.append(info["cid"])
+                    del state.uploads[rel]
+        if not dry_run:
+            state.save()
+
+        managed = state.managed_cids()
+        unmanaged = sorted(cid for cid in on_tv if cid not in managed)
+        max_failures = int(scfg.get("max_upload_failures", 3))
+        skipped = {rel for rel, f in state.failures.items()
+                   if f["count"] >= max_failures and rel in catalog
+                   and (f["size"], f["mtime"]) == tuple(catalog[rel])}
+        state.failures = {rel: f for rel, f in state.failures.items() if rel in catalog}
+
+        to_upload = [rel for rel in season_files if rel not in state.uploads
+                     and not protected(rel) and rel not in unsettled and rel not in skipped]
+        current = set(want[part])
+        to_upload.sort(key=lambda rel: rel not in current)  # current group first (stable sort)
+        waiting = sum(1 for rel in season_files if rel not in state.uploads and rel in unsettled)
+        obsolete = [info["cid"] for rel, info in state.uploads.items()
+                    if rel not in season_files and not protected(rel)]
+        # Only while the share is online: there must be photos to replace them with.
+        delete_unmanaged = scfg.get("delete_unmanaged", False) and online
+
+        log.info("plan: upload %d, delete %d obsolete + %d replaced + %d unmanaged%s%s%s",
+                 len(to_upload), len(obsolete), replaced + len(state.pending_delete) if dry_run
+                 else len(state.pending_delete), len(unmanaged) if delete_unmanaged else 0,
+                 f", {waiting} still being copied" if waiting else "",
+                 f", {len(skipped)} skipped after {max_failures} failed uploads" if skipped else "",
+                 "" if delete_unmanaged or not unmanaged else
+                 f" ({len(unmanaged)} photo(s) not uploaded by this service are left alone)")
+        if dry_run:
+            for rel in to_upload[:10]:
+                log.info("  would upload %s", rel)
+            if len(to_upload) > 10:
+                log.info("  ... and %d more", len(to_upload) - 10)
+            return True
+
+        # 1. Free storage first: photos put on the TV by other means.
+        if delete_unmanaged and unmanaged:
+            delete_cids(tv, unmanaged)
+            log.info("deleted %d unmanaged photo(s)", len(unmanaged))
+
+        # 2. Current group first, so the day/night switch happens as early as possible.
+        upload_files(tv, source, state, [r for r in to_upload if r in current], catalog, max_failures)
+        set_favourites_and_slideshow(cfg, tv, state, want[part])
+        upload_files(tv, source, state, [r for r in to_upload if r not in current], catalog, max_failures)
+
+        # 3. Delete last, after the new photos are showing.
+        gone = set(obsolete) | set(state.pending_delete)
+        if gone:
+            delete_cids(tv, sorted(gone))
+            state.uploads = {rel: info for rel, info in state.uploads.items() if info["cid"] not in gone}
+            state.pending_delete = []
+            log.info("deleted %d photo(s)", len(gone))
+        return True
+    except TVGone as e:
+        log.info("%s - will resume later", e)
+    except Exception as e:
+        log.warning("sync interrupted: %s: %s - will retry", type(e).__name__, e)
+    finally:
+        tv.close()
+        source.close()
+        if not dry_run:
+            state.save()
+    return False
+
+
+# --------------------------------------------------------------------------- status page
+
+class RecentLog(logging.Handler):
+    """Keeps the last log lines for the status page."""
+
+    def __init__(self, size=200):
+        super().__init__()
+        self.lines = collections.deque(maxlen=size)
+
+    def emit(self, record):
+        self.lines.append(self.format(record))
+
+
+def start_status_page(port, recent, info):
+    """Plain-text status page (the app's 'Open' button in umbrelOS). Read-only, no secrets."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = "\n".join([f"pic2frame Art Mode scheduler - {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
+                              + [f"{k}: {v}" for k, v in info.items()]
+                              + ["", "Recent log (newest last):", ""] + list(recent.lines)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # no access log
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("", port), Handler)
+    except OSError as e:
+        log.warning("status page: cannot listen on port %d (%s) - continuing without it", port, e)
+        return
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("status page on port %d", port)
+
+
+# --------------------------------------------------------------------------- main
+
+def load_config(path):
+    cfg = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    for section in ("schedule", "sync", "photos"):
+        cfg.setdefault(section, {})
+    return cfg
+
+
+def show_status(cfg, state, source):
+    now = datetime.now()
+    sched = cfg["schedule"]
+    season_start, season = current_season(now.date(), cfg["seasons"])
+    print(f"now {now:%Y-%m-%d %H:%M}, season {season} (since {season_start}), {current_daypart(now, sched)}")
+    print(f"day from {resolve_time(sched.get('day_start', '07:00'), now.date(), sched):%H:%M}, "
+          f"night from {resolve_time(sched.get('night_start', '19:00'), now.date(), sched):%H:%M}")
+    folders = sorted({f for s in SEASONS if s in cfg.get("groups", {}) for f in group_folders(cfg, s)})
+    catalog, offline, online = scan(source, folders, state.catalog)
+    source.close()
+    print(f"photo source {source}: {'online' if online else 'NOT REACHABLE (last listing shown)'}")
+    for folder in folders:
+        n = sum(1 for rel in catalog if in_folder(rel, folder))
+        print(f"  {folder:12s} {n:5d}{'  (missing)' if folder in offline and online else ''}")
+    for s in SEASONS:
+        if s in cfg.get("groups", {}):
+            want = desired_photos(cfg, s, season_start, catalog)
+            print(f"  {s:7s} day {len(want['day']):4d}  night {len(want['night']):4d}")
+    print(f"managed photos on the TV (state file): {len(state.uploads)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default="/data/config.toml")
+    ap.add_argument("--once", action="store_true", help="one sync pass, then exit")
+    ap.add_argument("--dry-run", action="store_true", help="read from the TV and the share, change nothing")
+    ap.add_argument("--pair", action="store_true",
+                    help="pair with the TV (confirm 'Allow' on the TV within 90 s) and save the token")
+    ap.add_argument("--status", action="store_true",
+                    help="show season, day/night and the photo counts on the share (no TV access)")
+    args = ap.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S", stream=sys.stdout)
+    logging.getLogger("samsungtvws").setLevel(logging.WARNING)
+    # smbprotocol warns about normal connection teardown (e.g. "socket aborted by peer").
+    for noisy in ("smbprotocol", "smbclient", "spnego"):
+        logging.getLogger(noisy).setLevel(logging.ERROR)
+    try:
+        import urllib3
+        urllib3.disable_warnings()
+    except ImportError:
+        pass
+
+    # SIGTERM (container stop) -> normal exit; the state is saved after every upload anyway.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    config = Path(args.config)
+    if not config.exists():
+        if args.once or args.status or args.pair or args.dry_run:
+            raise SystemExit(f"config file {config} not found")
+        # Service mode: wait instead of exiting, so the container does not restart in a loop.
+        log.warning("config file %s not found - copy config.example.toml to it and edit it; waiting", config)
+        while not config.exists():
+            time.sleep(30)
+        log.info("config file found")
+
+    cfg = load_config(config)
+    state = State(cfg["sync"].get("state_file", "/data/state.json"))
+
+    if args.pair:
+        from samsungtvws import SamsungTVWS
+        t = cfg["tv"]
+        token_file = Path(t.get("token_file", "/data/frame_token.txt"))
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        print("Confirm the 'Allow' prompt on the TV now (waiting up to 90 s) ...")
+        tv = SamsungTVWS(t["host"], port=8002, token_file=str(token_file), timeout=90,
+                         name=t.get("client_name", "pic2frame"))
+        try:
+            tv.open()
+        finally:
+            tv.close()
+        ok = token_file.exists() and token_file.stat().st_size > 0
+        print(f"Paired, token saved to {token_file}" if ok else "No token received - pairing not confirmed?")
+        return 0 if ok else 1
+
+    source = make_source(cfg["photos"])
+    if args.status:
+        show_status(cfg, state, source)
+        return 0
+
+    if args.once:
+        return 0 if sync(cfg, state, source, args.dry_run) else 1
+
+    interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
+    info = {"photos": str(source), "TV": cfg["tv"]["host"], "check every": f"{interval // 60} min"}
+    port = int(cfg.get("status", {}).get("port", 0))
+    if port:
+        recent = RecentLog()
+        recent.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logging.getLogger().addHandler(recent)
+        start_status_page(port, recent, info)
+    log.info("started, photos from %s, checking every %d min", source, interval // 60)
+    while True:
+        ok = sync(cfg, state, source, args.dry_run)
+        info["last pass"] = f"{datetime.now():%Y-%m-%d %H:%M} ({'completed' if ok else 'skipped or interrupted, see log'})"
+        info["managed photos on the TV"] = len(state.uploads)
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

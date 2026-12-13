@@ -1,0 +1,72 @@
+# pic2frame Art Mode scheduler - copy to data/config.toml (in the app folder) and adjust.
+# Inside the container the app folder's data/ is /data.
+
+[tv]
+host = "192.168.178.60"             # give the TV a fixed IP (DHCP reservation in the router)
+token_file = "/data/frame_token.txt" # pairing token; created on first connection (confirm "Allow" on the TV)
+client_name = "pic2frame"
+timeout = 30
+
+[photos]
+# Where the photos come from: one subfolder per category (Grow, Nature, Night, ...).
+# All JPGs there are used as they are: put the mat-style or the window-style renders there.
+# Replacing a file (other size or date) makes the service upload it again.
+source = "smb"                       # "smb" (network share) or "local" (folder in the container)
+# The user's FRITZ!Box 6490 serves SMB2/3 (port 445) only over IPv6; on IPv4 port 445 is closed
+# and port 139 (NetBIOS) does not work with smbprotocol. So use the box's IPv6 ULA address
+# (fd00::...), found e.g. with `getent ahostsv6 fritz.box` on the Pi or `ping -6 fritz.box`.
+# The app uses host networking, because Docker's default bridge has no IPv6.
+server = "fd00::xxxx:xxxx:xxxx:xxxx"     # placeholder: the FRITZ!Box ULA (see docs above)
+share = "NAS"                        # share name as seen in \\server\<share>
+path = "STICK/Frame"                 # folder within the share
+username = "media"                   # FRITZ!Box user with NAS access (read is enough)
+password_file = "/data/.smb_secrets.txt"  # password in a separate file, keep it private (chmod 600)
+# root = "/photos"                   # for source = "local": folder mounted into the container
+min_age_minutes = 10                 # do not upload files changed less than this ago (still being copied)
+
+[status]
+port = 8770               # plain-text status page (umbrelOS "Open" button); 0 = off
+
+[schedule]
+check_minutes = 5        # how often the service looks at the clock and the TV
+slideshow_minutes = 10   # TV shuffle interval
+day_start = "07:00"      # "HH:MM", or "sunrise" / "sunset" with optional offset in minutes, e.g. "sunrise+30"
+night_start = "19:00"
+# Needed only for sunrise/sunset:
+# latitude = 52.52
+# longitude = 13.40
+
+[seasons]
+# Start dates (MM-DD). Each season lasts until the next one starts.
+spring = "03-01"
+summer = "06-01"
+autumn = "09-01"
+winter = "12-01"
+
+# Category folders (relative to the photos folder) per season and day/night.
+# 'limit' caps the number of photos per day/night group (random but stable for the season).
+[groups.winter]
+day = ["Snow", "Sky", "Town"]
+night = ["Night", "Star"]
+limit = 250
+
+[groups.spring]
+day = ["Grow", "Nature", "Sky"]
+night = ["Night", "Star"]
+limit = 250
+
+[groups.summer]
+day = ["Sea", "Sun", "Nature"]
+night = ["Night", "Star"]
+limit = 250
+
+[groups.autumn]
+day = ["Nature", "Sky", "Town"]
+night = ["Night", "Star"]
+limit = 250
+
+[sync]
+state_file = "/data/state.json"
+only_in_art_mode = true    # never change anything while the TV is used as a TV
+delete_unmanaged = true    # also delete photos NOT uploaded by this service (e.g. via USB), first, to free storage
+max_upload_failures = 3    # skip a file after this many failed uploads (until it changes)

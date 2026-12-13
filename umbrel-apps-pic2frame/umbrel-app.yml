@@ -3,7 +3,7 @@ id: umbrel-apps-pic2frame
 name: pic2frame
 tagline: Seasonal day/night photo rotation for Samsung The Frame
 category: automation
-version: "1.0.1"
+version: "1.0.2"
 port: 8770
 description: >-
   Keeps the photos of the current season on a Samsung The Frame TV and lets the TV's own
@@ -20,5 +20,6 @@ gallery: []
 path: ""
 dependencies: []
 releaseNotes: >-
-  1.0.1: config.toml changes are picked up at the next pass, no restart needed. 1.0.0: first release.
+  1.0.2: quiet windows (sync.quiet) for hard power cuts, boot grace after the TV comes back,
+  guard against an incomplete photo list, TV on/off changes logged once. 1.0.1: config.toml changes are picked up at the next pass, no restart needed. 1.0.0: first release.
 submitter: schmonet

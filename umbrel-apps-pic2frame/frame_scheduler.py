@@ -369,8 +369,31 @@ RUNTIME = {"tv_up": None, "tv_up_since": None, "quiet": None, "shrink_seen": Fal
            "cfg": None}           # current config, for the control commands
 
 
+def with_timeout(seconds, fn, *args, **kwargs):
+    """Run fn in a helper thread and give up after seconds. samsungtvws waits for a matching
+    answer from the TV without an overall limit; some calls (e.g. set_artmode right after the
+    TV woke up in TV mode) never get one and would block forever."""
+    box = {}
+
+    def run():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except BaseException as e:
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError(f"no answer from the TV within {seconds:g} s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
 class TV:
-    """Thin wrapper around samsungtvws' art API with reconnect-and-retry."""
+    """Thin wrapper around samsungtvws' art API with reconnect-and-retry and a hard time limit
+    per call (uploads 180 s, everything else 60 s)."""
 
     def __init__(self, tv_cfg):
         from samsungtvws import SamsungTVWS
@@ -380,12 +403,13 @@ class TV:
             timeout=tv_cfg.get("timeout", 30), name=tv_cfg.get("client_name", "pic2frame")).art()
         self.art = None
 
-    def call(self, method, *args, retries=2, **kwargs):
+    def call(self, method, *args, retries=2, limit=None, **kwargs):
+        limit = limit or (180 if method == "upload" else 60)
         for attempt in range(retries + 1):
             try:
                 if self.art is None:
-                    self.art = self._factory()
-                return getattr(self.art, method)(*args, **kwargs)
+                    self.art = with_timeout(limit, self._factory)
+                return with_timeout(limit, getattr(self.art, method), *args, **kwargs)
             except Exception:
                 self.close()
                 if attempt == retries:
@@ -735,11 +759,16 @@ def control_artmode(cfg, query):
     while True:
         tv = TV(cfg["tv"])
         try:
-            mode = tv.call("get_artmode", retries=0)
+            mode = tv.call("get_artmode", retries=0, limit=15)
             if mode != "on":
-                tv.call("set_artmode", "on", retries=0)
+                try:
+                    tv.call("set_artmode", "on", retries=0, limit=15)
+                except TimeoutError:
+                    pass  # the TV may switch without answering - checked below
+                tv.close()
                 time.sleep(3)
-                mode = tv.call("get_artmode", retries=0)
+                tv = TV(cfg["tv"])
+                mode = tv.call("get_artmode", retries=0, limit=15)
             if mode == "on":
                 RUNTIME["paused_until"] = None
                 RUNTIME["soon"] = _now() + timedelta(seconds=10)
@@ -770,17 +799,20 @@ def control_standby(cfg, query):
                      timeout=t.get("timeout", 30), name=t.get("client_name", "pic2frame"))
     try:
         if hold > 0:
-            tv.hold_key("KEY_POWER", hold)
+            with_timeout(hold + 20, tv.hold_key, "KEY_POWER", hold)
         else:
-            tv.send_key("KEY_POWER")
+            with_timeout(20, tv.send_key, "KEY_POWER")
     finally:
-        tv.close()
+        try:
+            tv.close()
+        except Exception:
+            pass
     time.sleep(5)
     after = "not reachable"
     if tv_reachable(t["host"]):
         try:
             art = TV(t)
-            after = f"reachable, art mode {art.call('get_artmode', retries=0)!r}"
+            after = f"reachable, art mode {art.call('get_artmode', retries=0, limit=15)!r}"
             art.close()
         except Exception as e:
             after = f"reachable ({type(e).__name__})"
@@ -815,11 +847,14 @@ def start_status_page(port, recent, info):
             cfg = RUNTIME["cfg"] or {}
             if not cfg.get("control", {}).get("enabled", False):
                 return self.reply(403, "control commands are off ([control] enabled = false)")
-            with _control_lock:  # one command at a time
-                try:
-                    ok, text = command(cfg, dict(parse_qsl(url.query)))
-                except Exception as e:
-                    ok, text = False, f"{type(e).__name__}: {e}"
+            if not _control_lock.acquire(blocking=False):  # one command at a time
+                return self.reply(409, "busy - another command is still running, try again shortly")
+            try:
+                ok, text = command(cfg, dict(parse_qsl(url.query)))
+            except Exception as e:
+                ok, text = False, f"{type(e).__name__}: {e}"
+            finally:
+                _control_lock.release()
             log.log(logging.INFO if ok else logging.WARNING, "command %s from %s: %s",
                     url.path, self.client_address[0], text)
             self.reply(200 if ok else 503, text)

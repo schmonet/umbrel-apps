@@ -1,0 +1,2 @@
+samsungtvws==3.0.7
+smbprotocol==1.17.0

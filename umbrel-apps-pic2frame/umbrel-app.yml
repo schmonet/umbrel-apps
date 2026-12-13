@@ -1,0 +1,24 @@
+manifestVersion: 1
+id: umbrel-apps-pic2frame
+name: pic2frame
+tagline: Seasonal day/night photo rotation for Samsung The Frame
+category: automation
+version: "1.0.0"
+port: 8770
+description: >-
+  Keeps the photos of the current season on a Samsung The Frame TV and lets the TV's own
+  shuffle slideshow show only the day or the night group. Photos are read from an SMB share
+  (one folder per category) and uploaded through the TV's local Art Mode API, without matte,
+  Art Store or cloud. The app has no settings UI: configure it in data/config.toml.
+  The "Open" button shows a plain-text status page.
+developer: schmonet
+website: https://github.com/schmonet/umbrel-apps
+repo: https://github.com/schmonet/umbrel-apps
+support: https://github.com/schmonet/umbrel-apps/issues
+icon: https://raw.githubusercontent.com/schmonet/umbrel-apps/main/umbrel-apps-pic2frame/icon.png
+gallery: []
+path: ""
+dependencies: []
+releaseNotes: >-
+  First release.
+submitter: schmonet

@@ -23,6 +23,11 @@ Safety rules:
   * Files that are still being copied (mtime younger than photos.min_age_minutes, or size or
     mtime changed since the last pass) are not uploaded yet.
   * A file that fails to upload repeatedly is skipped until it changes.
+  * Quiet windows (sync.quiet, e.g. around a hard power cut by a switched socket): no TV
+    access at all; a running pass stops before its next write to the TV.
+  * Boot grace: after the TV comes back, nothing is changed for sync.boot_grace_minutes.
+  * Shrink guard: if the TV suddenly lists less than half of the photos this service
+    uploaded, the pass is skipped; the loss is accepted only if the next pass sees it too.
   * Only photos uploaded by this service are managed (tracked in the state file). Photos put
     on the TV in other ways (USB, SmartThings) are left alone unless
     sync.delete_unmanaged = true; then they are deleted first, to free storage.
@@ -101,6 +106,23 @@ def current_daypart(now, sched):
     day_start = resolve_time(sched.get("day_start", "07:00"), now.date(), sched)
     night_start = resolve_time(sched.get("night_start", "19:00"), now.date(), sched)
     return "day" if day_start <= now < night_start else "night"
+
+
+def parse_window(spec):
+    """'23:50-00:10' -> (start, end) in minutes after midnight; the window may cross midnight."""
+    a, b = (s.strip() for s in spec.split("-"))
+    to_min = lambda hhmm: int(hhmm.split(":")[0]) * 60 + int(hhmm.split(":")[1])
+    return to_min(a), to_min(b)
+
+
+def quiet_window(now, windows):
+    """The first quiet window (config string) that contains now, or None."""
+    m = now.hour * 60 + now.minute
+    for spec in windows:
+        start, end = parse_window(spec)
+        if (start <= m < end) if start <= end else (m >= start or m < end):
+            return spec
+    return None
 
 
 def current_season(today, seasons):
@@ -327,6 +349,19 @@ class TVGone(Exception):
     pass
 
 
+class QuietTime(Exception):
+    """A quiet window (sync.quiet) began during a pass: stop before the next write to the TV."""
+
+
+def _now():  # separate function so tests can move the clock
+    return datetime.now()
+
+
+# In-memory service state that need not survive a restart (only used to decide what to log
+# and whether the TV has just come back).
+RUNTIME = {"tv_up": None, "tv_up_since": None, "quiet": None, "shrink_seen": False}
+
+
 class TV:
     """Thin wrapper around samsungtvws' art API with reconnect-and-retry."""
 
@@ -370,16 +405,27 @@ def tv_reachable(host, port=8001, timeout=3):
 
 # --------------------------------------------------------------------------- sync
 
-def delete_cids(tv, cids):
+def delete_cids(tv, cids, check=lambda: None, state=None):
+    """Delete in batches of 20. With state, each batch is removed from the state right away,
+    so an interrupted pass does not leave many deleted photos recorded as present."""
     for i in range(0, len(cids), 20):
-        tv.call("delete_list", cids[i:i + 20])
+        check()
+        batch = cids[i:i + 20]
+        tv.call("delete_list", batch)
+        if state is not None:
+            gone = set(batch)
+            state.uploads = {rel: v for rel, v in state.uploads.items() if v["cid"] not in gone}
+            state.pending_delete = [c for c in state.pending_delete if c not in gone]
+            state.save()
 
 
-def upload_files(tv, source, state, rels, catalog, max_failures):
+def upload_files(tv, source, state, rels, catalog, max_failures, check=lambda: None):
     """Upload rels one by one. A failing file is counted in state.failures and skipped;
-    TVGone is raised when the TV went away, RuntimeError after 3 failures in a row."""
+    TVGone is raised when the TV went away, RuntimeError after 3 failures in a row.
+    check() runs before every upload and raises QuietTime when a quiet window begins."""
     in_a_row = 0
     for i, rel in enumerate(rels, 1):
+        check()
         size, mtime = catalog[rel]
         try:
             data = source.read(rel)
@@ -410,19 +456,23 @@ def upload_files(tv, source, state, rels, catalog, max_failures):
             log.info("  uploaded %d/%d", i, len(rels))
 
 
-def set_favourites_and_slideshow(cfg, tv, state, current_rels):
+def set_favourites_and_slideshow(cfg, tv, state, current_rels, check=lambda: None):
     want_favs = {state.uploads[rel]["cid"] for rel in current_rels if rel in state.uploads}
     if not want_favs:
         log.info("no photos of the current group on the TV yet - favourites unchanged")
         return
+    check()
     favs = {p["content_id"] for p in tv.call("available", FAVOURITES)}
     fav_on, fav_off = want_favs - favs, favs - want_favs
     if fav_on or fav_off:
         log.info("favourites: %d on, %d off (target %d)", len(fav_on), len(fav_off), len(want_favs))
     for cid in sorted(fav_off):
+        check()
         tv.call("set_favourite", cid, "off")
     for cid in sorted(fav_on):
+        check()
         tv.call("set_favourite", cid, "on")
+    check()
 
     minutes = int(cfg["schedule"].get("slideshow_minutes", 10))
     rot = tv.call("get_auto_rotation_status")
@@ -445,9 +495,39 @@ def sync(cfg, state, source, dry_run=False, now=None):
         log.warning("not paired with the TV yet (no %s) - run --pair once", token_file)
         return False
 
-    # Check the TV first, so an idle TV costs no share access.
+    # Quiet windows: no TV access at all, e.g. around a hard power cut by a switched socket.
+    quiet = scfg.get("quiet", [])
+    window = quiet_window(_now(), quiet)
+    if window:
+        if RUNTIME["quiet"] != window:
+            log.info("quiet window %s - no changes on the TV until it ends", window)
+            RUNTIME["quiet"] = window
+        return False
+    if RUNTIME["quiet"]:
+        log.info("quiet window %s over", RUNTIME["quiet"])
+        RUNTIME["quiet"] = None
+
+    def check():
+        w = quiet_window(_now(), quiet)
+        if w:
+            raise QuietTime(w)
+
+    # Check the TV first, so an idle TV costs no share access. Log only the changes.
     if not tv_reachable(host):
-        log.info("TV %s not reachable (off or deep standby) - will retry", host)
+        if RUNTIME["tv_up"] is not False:
+            log.info("TV %s not reachable (off or deep standby) - checking every %s min",
+                     host, sched.get("check_minutes", 5))
+        RUNTIME["tv_up"], RUNTIME["tv_up_since"] = False, None
+        return False
+    if RUNTIME["tv_up"] is False:
+        RUNTIME["tv_up_since"] = _now()
+        log.info("TV %s is reachable again", host)
+    RUNTIME["tv_up"] = True
+    # Boot grace: right after power-on the TV may answer before its photo list is complete.
+    grace = float(scfg.get("boot_grace_minutes", 3))
+    since = RUNTIME["tv_up_since"]
+    if since and _now() - since < timedelta(minutes=grace):
+        log.info("TV just came back - waiting %g min before any change (boot grace)", grace)
         return False
 
     catalog, offline, online = scan(source, group_folders(cfg, season), state.catalog)
@@ -472,6 +552,7 @@ def sync(cfg, state, source, dry_run=False, now=None):
                  or (rel in previous and tuple(previous[rel]) != (size, mtime))}
 
     tv = TV(cfg["tv"])
+    to_upload = []
     try:
         if scfg.get("only_in_art_mode", True):
             mode = tv.call("get_artmode")
@@ -480,6 +561,22 @@ def sync(cfg, state, source, dry_run=False, now=None):
                 return False
 
         on_tv = {p["content_id"] for p in tv.call("available", MY_PHOTOS)}
+
+        # Shrink guard: if most of our photos are suddenly missing, the TV may not have finished
+        # loading its library. Believe it only if the next pass sees the same.
+        mine = {info["cid"] for info in state.uploads.values()}
+        missing = mine - on_tv
+        if len(mine) >= 10 and len(missing) > len(mine) / 2:
+            if not RUNTIME["shrink_seen"]:
+                if not dry_run:
+                    RUNTIME["shrink_seen"] = True
+                log.warning("TV lists only %d of the %d photos this service uploaded - TV still starting? "
+                            "Skipping this pass; if it persists, it is accepted at the next pass",
+                            len(mine) - len(missing), len(mine))
+                return False
+            log.warning("TV still lists only %d of %d photos - accepting that %d photo(s) are gone",
+                        len(mine) - len(missing), len(mine), len(missing))
+        RUNTIME["shrink_seen"] = False
 
         # Forget uploads the user deleted on the TV; replace files that changed on the share.
         state.pending_delete = [cid for cid in state.pending_delete if cid in on_tv]
@@ -530,22 +627,25 @@ def sync(cfg, state, source, dry_run=False, now=None):
 
         # 1. Free storage first: photos put on the TV by other means.
         if delete_unmanaged and unmanaged:
-            delete_cids(tv, unmanaged)
+            delete_cids(tv, unmanaged, check)
             log.info("deleted %d unmanaged photo(s)", len(unmanaged))
 
         # 2. Current group first, so the day/night switch happens as early as possible.
-        upload_files(tv, source, state, [r for r in to_upload if r in current], catalog, max_failures)
-        set_favourites_and_slideshow(cfg, tv, state, want[part])
-        upload_files(tv, source, state, [r for r in to_upload if r not in current], catalog, max_failures)
+        upload_files(tv, source, state, [r for r in to_upload if r in current], catalog, max_failures, check)
+        set_favourites_and_slideshow(cfg, tv, state, want[part], check)
+        upload_files(tv, source, state, [r for r in to_upload if r not in current], catalog, max_failures, check)
 
         # 3. Delete last, after the new photos are showing.
         gone = set(obsolete) | set(state.pending_delete)
         if gone:
-            delete_cids(tv, sorted(gone))
-            state.uploads = {rel: info for rel, info in state.uploads.items() if info["cid"] not in gone}
-            state.pending_delete = []
+            delete_cids(tv, sorted(gone), check, state)
             log.info("deleted %d photo(s)", len(gone))
         return True
+    except QuietTime as q:
+        RUNTIME["quiet"] = str(q)
+        left = sum(1 for rel in to_upload if rel not in state.uploads)
+        log.info("quiet window %s began - stopped before the next change%s; resuming after it",
+                 q, f", {left} upload(s) left" if left else "")
     except TVGone as e:
         log.info("%s - will resume later", e)
     except Exception as e:
@@ -692,7 +792,8 @@ def main():
         return 0 if sync(cfg, state, source, args.dry_run) else 1
 
     interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
-    info = {"photos": str(source), "TV": cfg["tv"]["host"], "check every": f"{interval // 60} min"}
+    info = {"photos": str(source), "TV": cfg["tv"]["host"], "check every": f"{interval // 60} min",
+            "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none"}
     port = int(cfg.get("status", {}).get("port", 0))
     if port:
         recent = RecentLog()
@@ -712,7 +813,8 @@ def main():
                 cfg, source = new_cfg, new_source
                 interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
                 info.update({"photos": str(source), "TV": cfg["tv"]["host"],
-                             "check every": f"{interval // 60} min"})
+                             "check every": f"{interval // 60} min",
+                             "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none"})
                 log.info("config reloaded, photos from %s, checking every %d min", source, interval // 60)
         except Exception as e:
             log.error("config %s not reloaded, keeping the previous one (%s: %s)", config, type(e).__name__, e)

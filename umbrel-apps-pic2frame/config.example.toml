@@ -70,3 +70,8 @@ state_file = "/data/state.json"
 only_in_art_mode = true    # never change anything while the TV is used as a TV
 delete_unmanaged = true    # also delete photos NOT uploaded by this service (e.g. via USB), first, to free storage
 max_upload_failures = 3    # skip a file after this many failed uploads (until it changes)
+# Quiet windows "HH:MM-HH:MM" (may cross midnight): no TV access at all. A running pass stops
+# before its next upload, delete or favourite change. Put one around every time the TV's power
+# is cut hard (e.g. a switched socket at 00:00), starting a few minutes before the cut.
+quiet = ["23:50-00:10"]
+boot_grace_minutes = 3     # after the TV comes back, wait this long before changing anything

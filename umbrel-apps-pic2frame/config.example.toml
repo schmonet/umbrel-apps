@@ -75,3 +75,16 @@ max_upload_failures = 3    # skip a file after this many failed uploads (until i
 # is cut hard (e.g. a switched socket at 00:00), starting a few minutes before the cut.
 quiet = ["23:50-00:10"]
 boot_grace_minutes = 3     # after the TV comes back, wait this long before changing anything
+
+[control]
+# HTTP commands for home automation, e.g. FHEM, which also switches the TV's power socket.
+# HTTP POST on the status port (no login - anyone in the home network can send them):
+#   /wake                 Wake-on-LAN packet to the TV (needs mac; TV setting "Power On with Mobile")
+#   /artmode[?wait=120]   wait until the TV answers, then switch it to Art Mode
+#   /standby[?hold=3]     pause the service (pause_minutes), then send the TV's power key
+# Example: curl -X POST http://192.168.178.2:8770/artmode
+enabled = false
+mac = "aa:bb:cc:dd:ee:ff"     # the TV's LAN MAC address (TV menu: Support > About This TV)
+broadcast = "192.168.178.255"
+standby_hold_seconds = 0      # 0 = short press of the power key, e.g. 3 = long press
+pause_minutes = 15            # after /standby: no TV access by the service for this long

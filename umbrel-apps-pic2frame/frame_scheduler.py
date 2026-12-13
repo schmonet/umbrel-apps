@@ -15,8 +15,10 @@ style is decided by which files are put on the share). A changed file (size or m
 uploaded again and its old copy deleted.
 
 Safety rules:
-  * The TV is never woken. When it is off or in deep standby it refuses connections; the
-    service just tries again later. Nothing is changed while the TV is not in Art Mode.
+  * The service never wakes the TV by itself. When the TV is off or in deep standby it refuses
+    connections; the service just tries again later. Nothing is changed while the TV is not in
+    Art Mode. Waking, Art Mode and standby happen only on explicit HTTP commands from home
+    automation (POST /wake, /artmode, /standby on the status port; [control] in the config).
   * If the share cannot be reached, the last listing is used: day/night switching keeps
     working, but nothing is uploaded or deleted. A missing category folder is treated the
     same way (its photos stay on the TV), so an unmounted stick never empties the TV.
@@ -359,7 +361,11 @@ def _now():  # separate function so tests can move the clock
 
 # In-memory service state that need not survive a restart (only used to decide what to log
 # and whether the TV has just come back).
-RUNTIME = {"tv_up": None, "tv_up_since": None, "quiet": None, "shrink_seen": False}
+RUNTIME = {"tv_up": None, "tv_up_since": None, "quiet": None, "shrink_seen": False,
+           "paused_until": None,  # set by /standby: no TV access by the service until then
+           "busy": False,         # a sync pass is talking to the TV
+           "soon": None,          # run the next pass at this time instead of after check_minutes
+           "cfg": None}           # current config, for the control commands
 
 
 class TV:
@@ -507,10 +513,19 @@ def sync(cfg, state, source, dry_run=False, now=None):
         log.info("quiet window %s over", RUNTIME["quiet"])
         RUNTIME["quiet"] = None
 
+    # Pause after a /standby command (the TV's power is about to be cut).
+    paused = RUNTIME["paused_until"]
+    if paused and _now() < paused:
+        log.info("paused after /standby until %s - no changes on the TV", f"{paused:%H:%M}")
+        return False
+    RUNTIME["paused_until"] = None
+
     def check():
         w = quiet_window(_now(), quiet)
         if w:
             raise QuietTime(w)
+        if RUNTIME["paused_until"] and _now() < RUNTIME["paused_until"]:
+            raise QuietTime("pause after /standby")
 
     # Check the TV first, so an idle TV costs no share access. Log only the changes.
     if not tv_reachable(host):
@@ -528,6 +543,7 @@ def sync(cfg, state, source, dry_run=False, now=None):
     since = RUNTIME["tv_up_since"]
     if since and _now() - since < timedelta(minutes=grace):
         log.info("TV just came back - waiting %g min before any change (boot grace)", grace)
+        RUNTIME["soon"] = since + timedelta(minutes=grace, seconds=15)
         return False
 
     catalog, offline, online = scan(source, group_folders(cfg, season), state.catalog)
@@ -553,6 +569,7 @@ def sync(cfg, state, source, dry_run=False, now=None):
 
     tv = TV(cfg["tv"])
     to_upload = []
+    RUNTIME["busy"] = True
     try:
         if scfg.get("only_in_art_mode", True):
             mode = tv.call("get_artmode")
@@ -642,15 +659,19 @@ def sync(cfg, state, source, dry_run=False, now=None):
             log.info("deleted %d photo(s)", len(gone))
         return True
     except QuietTime as q:
-        RUNTIME["quiet"] = str(q)
         left = sum(1 for rel in to_upload if rel not in state.uploads)
-        log.info("quiet window %s began - stopped before the next change%s; resuming after it",
-                 q, f", {left} upload(s) left" if left else "")
+        if str(q) in quiet:
+            RUNTIME["quiet"] = str(q)
+            log.info("quiet window %s began - stopped before the next change%s; resuming after it",
+                     q, f", {left} upload(s) left" if left else "")
+        else:
+            log.info("%s - stopped before the next change%s", q, f", {left} upload(s) left" if left else "")
     except TVGone as e:
         log.info("%s - will resume later", e)
     except Exception as e:
         log.warning("sync interrupted: %s: %s - will retry", type(e).__name__, e)
     finally:
+        RUNTIME["busy"] = False
         tv.close()
         source.close()
         if not dry_run:
@@ -671,11 +692,137 @@ class RecentLog(logging.Handler):
         self.lines.append(self.format(record))
 
 
+# --------------------------------------------------------------------------- control commands
+# Triggered by home automation (e.g. FHEM, which also switches the TV's power socket) with
+# HTTP POST on the status port. Off unless [control] enabled = true.
+
+def send_wol(mac, broadcast):
+    import socket
+    try:
+        raw = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    except ValueError:
+        raw = b""
+    if len(raw) != 6:
+        raise ValueError("control.mac must be a MAC address like aa:bb:cc:dd:ee:ff")
+    packet = b"\xff" * 6 + raw * 16
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for _ in range(3):
+            for addr in {broadcast, "255.255.255.255"}:
+                s.sendto(packet, (addr, 9))
+            time.sleep(0.2)
+
+
+def control_wake(cfg, query):
+    c = cfg.get("control", {})
+    if not c.get("mac"):
+        return False, "control.mac is not set in config.toml"
+    send_wol(c["mac"], c.get("broadcast", "255.255.255.255"))
+    return True, "Wake-on-LAN packet sent"
+
+
+def control_artmode(cfg, query):
+    """Wait until the TV answers (up to ?wait= s, default 120), then switch it to Art Mode."""
+    host = cfg["tv"]["host"]
+    wait = float(query.get("wait", 120))
+    t0 = time.monotonic()
+    while not tv_reachable(host):
+        if time.monotonic() - t0 > wait:
+            return False, f"TV not reachable within {wait:g} s (still off? Wake-on-LAN sent?)"
+        time.sleep(3)
+    last = "no answer"
+    while True:
+        tv = TV(cfg["tv"])
+        try:
+            mode = tv.call("get_artmode", retries=0)
+            if mode != "on":
+                tv.call("set_artmode", "on", retries=0)
+                time.sleep(3)
+                mode = tv.call("get_artmode", retries=0)
+            if mode == "on":
+                RUNTIME["paused_until"] = None
+                RUNTIME["soon"] = _now() + timedelta(seconds=10)
+                return True, f"Art Mode on (after {time.monotonic() - t0:.0f} s)"
+            last = f"art mode is {mode!r}"
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+        finally:
+            tv.close()
+        if time.monotonic() - t0 > wait:
+            return False, f"Art Mode not confirmed within {wait:g} s ({last})"
+        time.sleep(5)
+
+
+def control_standby(cfg, query):
+    """Pause the service, then send the power key (?hold=s for a long press)."""
+    from samsungtvws import SamsungTVWS
+    c, t = cfg.get("control", {}), cfg["tv"]
+    hold = float(query.get("hold", c.get("standby_hold_seconds", 0)))
+    pause = float(c.get("pause_minutes", 15))
+    RUNTIME["paused_until"] = _now() + timedelta(minutes=pause)
+    t0 = time.monotonic()
+    while RUNTIME["busy"] and time.monotonic() - t0 < 30:  # a running pass stops before its next change
+        time.sleep(0.5)
+    if not tv_reachable(t["host"]):
+        return True, f"TV not reachable (already off?) - service paused for {pause:g} min"
+    tv = SamsungTVWS(t["host"], port=8002, token_file=t.get("token_file", "/data/frame_token.txt"),
+                     timeout=t.get("timeout", 30), name=t.get("client_name", "pic2frame"))
+    try:
+        if hold > 0:
+            tv.hold_key("KEY_POWER", hold)
+        else:
+            tv.send_key("KEY_POWER")
+    finally:
+        tv.close()
+    time.sleep(5)
+    after = "not reachable"
+    if tv_reachable(t["host"]):
+        try:
+            art = TV(t)
+            after = f"reachable, art mode {art.call('get_artmode', retries=0)!r}"
+            art.close()
+        except Exception as e:
+            after = f"reachable ({type(e).__name__})"
+    return True, (f"power key sent ({f'held {hold:g} s' if hold > 0 else 'short press'}); "
+                  f"5 s later the TV is {after}; service paused for {pause:g} min")
+
+
+COMMANDS = {"/wake": control_wake, "/artmode": control_artmode, "/standby": control_standby}
+_control_lock = threading.Lock()
+
+
 def start_status_page(port, recent, info):
-    """Plain-text status page (the app's 'Open' button in umbrelOS). Read-only, no secrets."""
+    """Plain-text status page (the app's 'Open' button in umbrelOS), no secrets.
+    POST /wake, /artmode, /standby run the control commands when [control] enabled = true."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qsl, urlsplit
 
     class Handler(BaseHTTPRequestHandler):
+        def reply(self, code, text):
+            body = (text + "\n").encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            url = urlsplit(self.path)
+            command = COMMANDS.get(url.path.rstrip("/"))
+            if command is None:
+                return self.reply(404, "unknown command (use /wake, /artmode or /standby)")
+            cfg = RUNTIME["cfg"] or {}
+            if not cfg.get("control", {}).get("enabled", False):
+                return self.reply(403, "control commands are off ([control] enabled = false)")
+            with _control_lock:  # one command at a time
+                try:
+                    ok, text = command(cfg, dict(parse_qsl(url.query)))
+                except Exception as e:
+                    ok, text = False, f"{type(e).__name__}: {e}"
+            log.log(logging.INFO if ok else logging.WARNING, "command %s from %s: %s",
+                    url.path, self.client_address[0], text)
+            self.reply(200 if ok else 503, text)
+
         def do_GET(self):
             body = "\n".join([f"pic2frame Art Mode scheduler - {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
                               + [f"{k}: {v}" for k, v in info.items()]
@@ -793,13 +940,15 @@ def main():
 
     interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
     info = {"photos": str(source), "TV": cfg["tv"]["host"], "check every": f"{interval // 60} min",
-            "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none"}
+            "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none",
+            "control commands": "on" if cfg.get("control", {}).get("enabled") else "off"}
     port = int(cfg.get("status", {}).get("port", 0))
     if port:
         recent = RecentLog()
         recent.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
         logging.getLogger().addHandler(recent)
         start_status_page(port, recent, info)
+    RUNTIME["cfg"] = cfg
     log.info("started, photos from %s, checking every %d min", source, interval // 60)
     config_mtime = config.stat().st_mtime
     while True:
@@ -811,17 +960,26 @@ def main():
                 new_cfg = load_config(config)
                 new_source = make_source(new_cfg["photos"])
                 cfg, source = new_cfg, new_source
+                RUNTIME["cfg"] = cfg
                 interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
                 info.update({"photos": str(source), "TV": cfg["tv"]["host"],
                              "check every": f"{interval // 60} min",
-                             "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none"})
+                             "quiet windows": ", ".join(cfg["sync"].get("quiet", [])) or "none",
+                             "control commands": "on" if cfg.get("control", {}).get("enabled") else "off"})
                 log.info("config reloaded, photos from %s, checking every %d min", source, interval // 60)
         except Exception as e:
             log.error("config %s not reloaded, keeping the previous one (%s: %s)", config, type(e).__name__, e)
         ok = sync(cfg, state, source, args.dry_run)
         info["last pass"] = f"{datetime.now():%Y-%m-%d %H:%M} ({'completed' if ok else 'skipped or interrupted, see log'})"
         info["managed photos on the TV"] = len(state.uploads)
-        time.sleep(interval)
+        # Wait for the next pass; /artmode and the boot grace can bring it forward.
+        deadline = time.monotonic() + interval
+        while time.monotonic() < deadline:
+            soon = RUNTIME["soon"]
+            if soon and _now() >= soon:
+                break
+            time.sleep(5)
+        RUNTIME["soon"] = None
 
 
 if __name__ == "__main__":

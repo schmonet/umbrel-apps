@@ -700,7 +700,22 @@ def main():
         logging.getLogger().addHandler(recent)
         start_status_page(port, recent, info)
     log.info("started, photos from %s, checking every %d min", source, interval // 60)
+    config_mtime = config.stat().st_mtime
     while True:
+        # Pick up edits of config.toml without a restart (the status page port is only read at start).
+        try:
+            mtime = config.stat().st_mtime
+            if mtime != config_mtime:
+                config_mtime = mtime
+                new_cfg = load_config(config)
+                new_source = make_source(new_cfg["photos"])
+                cfg, source = new_cfg, new_source
+                interval = int(cfg["schedule"].get("check_minutes", 5)) * 60
+                info.update({"photos": str(source), "TV": cfg["tv"]["host"],
+                             "check every": f"{interval // 60} min"})
+                log.info("config reloaded, photos from %s, checking every %d min", source, interval // 60)
+        except Exception as e:
+            log.error("config %s not reloaded, keeping the previous one (%s: %s)", config, type(e).__name__, e)
         ok = sync(cfg, state, source, args.dry_run)
         info["last pass"] = f"{datetime.now():%Y-%m-%d %H:%M} ({'completed' if ok else 'skipped or interrupted, see log'})"
         info["managed photos on the TV"] = len(state.uploads)

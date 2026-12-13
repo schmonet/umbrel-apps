@@ -47,6 +47,7 @@ import collections
 import json
 import logging
 import math
+import os
 import random
 import signal
 import sys
@@ -847,6 +848,14 @@ def start_status_page(port, recent, info):
 
 # --------------------------------------------------------------------------- main
 
+def running_version():
+    """Version of this code (VERSION file written by the bootstrap) and the version the
+    installed docker-compose.yml asks for (PIC2FRAME_VERSION)."""
+    vfile = Path(__file__).with_name("VERSION")
+    code = vfile.read_text(encoding="utf-8").strip() if vfile.exists() else "dev"
+    return code, os.environ.get("PIC2FRAME_VERSION", code)
+
+
 def load_config(path):
     cfg = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     for section in ("schedule", "sync", "photos"):
@@ -949,7 +958,12 @@ def main():
         logging.getLogger().addHandler(recent)
         start_status_page(port, recent, info)
     RUNTIME["cfg"] = cfg
-    log.info("started, photos from %s, checking every %d min", source, interval // 60)
+    code, wanted = running_version()
+    info["version"] = code if code == wanted else f"{code} (installed app version {wanted} - code not updated, see log)"
+    log.info("pic2frame %s started, photos from %s, checking every %d min", code, source, interval // 60)
+    if code != wanted:
+        log.warning("running code %s, but the installed app version is %s - the app store copy of %s "
+                    "was not found at start", code, wanted, wanted)
     config_mtime = config.stat().st_mtime
     while True:
         # Pick up edits of config.toml without a restart (the status page port is only read at start).

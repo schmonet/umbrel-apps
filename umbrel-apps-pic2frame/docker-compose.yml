@@ -1,8 +1,6 @@
 services:
   scheduler:
     # Stock Python image (bookworm ships tzdata, needed for TZ), pinned by its multi-arch digest.
-    # The script comes from this app folder; the dependencies are installed into data/venv
-    # on first start (see entrypoint.sh).
     image: python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
     container_name: pic2frame
     restart: unless-stopped
@@ -16,10 +14,55 @@ services:
       PYTHONUNBUFFERED: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       HOME: /data
+      # Must equal "version" in umbrel-app.yml: the code of exactly this version is used.
+      PIC2FRAME_VERSION: "1.0.4"
     volumes:
       - ${APP_DATA_DIR}/data:/data
-      - ${APP_DATA_DIR}/entrypoint.sh:/app/entrypoint.sh:ro
-      - ${APP_DATA_DIR}/frame_scheduler.py:/app/frame_scheduler.py:ro
-      - ${APP_DATA_DIR}/requirements.txt:/app/requirements.txt:ro
-      - ${APP_DATA_DIR}/config.example.toml:/app/config.example.toml:ro
-    entrypoint: ["sh", "/app/entrypoint.sh"]
+      # umbrelOS copies only umbrel-app.yml and docker-compose.yml into app-data on an update,
+      # so the code is taken from umbrelOS' clone of the app store instead (read-only).
+      - /home/umbrel/umbrel/app-stores:/stores:ro
+    # Bootstrap (inline, because only this file is updated): copy the code of the version above
+    # from the store clone into /data/app, then run its entrypoint.sh. If the store is already
+    # ahead (new version not installed yet), the cached copy in /data/app keeps running.
+    # No "$" in here, so compose variable substitution cannot interfere.
+    entrypoint:
+      - python
+      - -c
+      - |
+        import glob, os, re, shutil, sys
+        want = os.environ["PIC2FRAME_VERSION"]
+        stores = os.environ.get("PIC2FRAME_STORES", "/stores")
+        app = os.environ.get("PIC2FRAME_APP", "/data/app")
+        files = ["frame_scheduler.py", "entrypoint.sh", "requirements.txt", "config.example.toml"]
+        def version(d):
+            try:
+                m = re.search(r'^version:\s*"?([^"\s]+)', open(os.path.join(d, "umbrel-app.yml")).read(), re.M)
+                return m.group(1) if m else None
+            except OSError:
+                return None
+        dirs = sorted(glob.glob(os.path.join(stores, "*", "umbrel-apps-pic2frame")))
+        match = [d for d in dirs if version(d) == want]
+        vfile = os.path.join(app, "VERSION")
+        cached = open(vfile).read().strip() if os.path.exists(vfile) else None
+        src = None
+        if match:
+            src = match[0]
+            print("pic2frame " + want + ": code from " + src, flush=True)
+        elif cached:
+            print("WARNING: pic2frame " + want + " not found in the app store clone - running the cached code of " + cached, flush=True)
+        elif dirs:
+            src = dirs[0]
+            print("WARNING: pic2frame " + want + " not found in the app store clone - using " + str(version(src)) + " from " + src, flush=True)
+        else:
+            sys.exit("pic2frame: no app store clone with umbrel-apps-pic2frame under " + stores)
+        if src:
+            tmp = app + ".new"
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp)
+            for f in files:
+                shutil.copy(os.path.join(src, f), tmp)
+            with open(os.path.join(tmp, "VERSION"), "w") as fh:
+                fh.write(str(version(src)) + "\n")
+            shutil.rmtree(app, ignore_errors=True)
+            os.rename(tmp, app)
+        os.execvp("sh", ["sh", os.path.join(app, "entrypoint.sh")])

@@ -44,7 +44,8 @@ autumn = "09-01"
 winter = "12-01"
 
 # Category folders (relative to the photos folder) per season and day/night.
-# 'limit' caps the number of photos per day/night group (random but stable for the season).
+# 'limit' caps the number of photos per day/night group: a random choice that stays the same for
+# the season (new each year); adding or removing one file changes at most one photo.
 [groups.winter]
 day = ["Snow", "Sky", "Town"]
 night = ["Night", "Star"]

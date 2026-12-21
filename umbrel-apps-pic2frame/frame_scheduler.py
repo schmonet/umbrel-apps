@@ -48,7 +48,7 @@ import json
 import logging
 import math
 import os
-import random
+import hashlib
 import signal
 import sys
 import threading
@@ -300,16 +300,29 @@ def scan(source, folders, previous):
     return catalog, offline, online
 
 
-def desired_photos(cfg, season, season_start, catalog):
-    """{daypart: [relative paths]} for the season, with optional per-daypart limit."""
+def selection_key(season, season_start):
+    return f"{season}-{season_start.isoformat()}"
+
+
+def desired_photos(cfg, season, season_start, catalog, keep=frozenset()):
+    """{daypart: [relative paths]} for the season, with optional per-daypart limit.
+
+    With a limit, every file gets a pseudo-random rank from a hash of the season (and its
+    start date) and its path; the files with the lowest ranks are taken. So the selection
+    is the same for the whole season and different next year, and adding or removing one
+    file changes at most one photo of the selection (1.0.7; 1.0.6 and older drew a new
+    random sample, which could swap almost all photos when one file changed).
+    Files in keep come first: used only in the season of the update to 1.0.7, so the
+    photos already on the TV are not all replaced by the new ranking."""
     group = cfg["groups"][season]
     result = {}
     for part in ("day", "night"):
         files = sorted({rel for rel in catalog for folder in group.get(part, []) if in_folder(rel, folder)})
         limit = group.get("limit")
         if limit and len(files) > limit:
-            # Same selection for the whole season, a different one next year.
-            files = sorted(random.Random(f"{season}-{season_start.isoformat()}-{part}").sample(files, limit))
+            seed = f"{selection_key(season, season_start)}-{part}"
+            rank = {rel: hashlib.sha256(f"{seed}/{rel}".encode("utf-8")).hexdigest() for rel in files}
+            files = sorted(sorted(files, key=lambda rel: (rel not in keep, rank[rel]))[:limit])
         result[part] = files
     return result
 
@@ -322,6 +335,8 @@ class State:
       pending_delete [cid] - replaced uploads still to be deleted on the TV
       catalog        {relative path: [size, mtime]} - last listing of the season's folders
       failures       {relative path: {count, size, mtime, error}} - failed uploads
+      keep_key       season key (selection_key) in which the photos already on the TV are kept
+                     first; set once when a state file from 1.0.6 or older is first used
     """
 
     def __init__(self, path):
@@ -333,12 +348,15 @@ class State:
         self.pending_delete = data.get("pending_delete", [])
         self.catalog = data.get("catalog", {})
         self.failures = data.get("failures", {})
+        # None = state from 1.0.6 or older (decided at the first pass), "" = nothing to keep.
+        self.keep_key = data.get("keep_key", None if self.uploads else "")
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"uploads": self.uploads, "pending_delete": self.pending_delete,
-                                   "catalog": self.catalog, "failures": self.failures}, indent=1),
+                                   "catalog": self.catalog, "failures": self.failures,
+                                   "keep_key": self.keep_key or ""}, indent=1),
                        encoding="utf-8")
         tmp.replace(self.path)
 
@@ -576,7 +594,12 @@ def sync(cfg, state, source, dry_run=False, now=None):
     if not dry_run:
         state.catalog = {rel: list(v) for rel, v in catalog.items()}
 
-    want = desired_photos(cfg, season, season_start, catalog)
+    key = selection_key(season, season_start)
+    if state.keep_key is None:  # first pass after the update to 1.0.7: keep what is on the TV
+        log.info("selection by rank since 1.0.7 - the photos on the TV are kept until the season ends")
+        state.keep_key = key
+    keep = frozenset(state.uploads) if state.keep_key == key else frozenset()
+    want = desired_photos(cfg, season, season_start, catalog, keep)
     season_files = sorted(set(want["day"]) | set(want["night"]))
     log.info("season %s (since %s), %s: %d day + %d night photo(s)%s",
              season, season_start, part, len(want["day"]), len(want["night"]),

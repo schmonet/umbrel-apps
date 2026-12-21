@@ -15,7 +15,7 @@ services:
       PYTHONDONTWRITEBYTECODE: "1"
       HOME: /data
       # Must equal "version" in umbrel-app.yml: the code of exactly this version is used.
-      PIC2FRAME_VERSION: "1.0.6"
+      PIC2FRAME_VERSION: "1.0.7"
     volumes:
       - ${APP_DATA_DIR}/data:/data
       # umbrelOS copies only umbrel-app.yml and docker-compose.yml into app-data on an update,

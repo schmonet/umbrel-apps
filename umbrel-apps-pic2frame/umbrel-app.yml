@@ -3,7 +3,7 @@ id: umbrel-apps-pic2frame
 name: pic2frame
 tagline: Seasonal day/night photo rotation for Samsung The Frame
 category: automation
-version: "1.0.5"
+version: "1.0.6"
 port: 8770
 description: >-
   Keeps the photos of the current season on a Samsung The Frame TV and lets the TV's own
@@ -20,6 +20,7 @@ gallery: []
 path: ""
 dependencies: []
 releaseNotes: >-
+  1.0.6: POST /artmode?wake=1 sends Wake-on-LAN at once and every 20 s until the TV answers (after a hard power cut the TV ignores the first packets), default wait then 300 s.
   1.0.5: hard time limits for all TV calls (/artmode hung forever when the TV woke in TV mode);
   a command sent while another runs answers 409 busy at once. 1.0.4: updates now really arrive - the code is taken from the app store clone (umbrelOS updates
   only copy umbrel-app.yml and docker-compose.yml); version shown in the log and on the status page.

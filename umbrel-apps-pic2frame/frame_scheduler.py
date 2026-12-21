@@ -746,14 +746,41 @@ def control_wake(cfg, query):
     return True, "Wake-on-LAN packet sent"
 
 
+def _flag(value):
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off")
+
+
 def control_artmode(cfg, query):
-    """Wait until the TV answers (up to ?wait= s, default 120), then switch it to Art Mode."""
+    """Wait until the TV answers (up to ?wait= s), then switch it to Art Mode.
+
+    ?wake=1 also sends a Wake-on-LAN packet at once and again every ?wake_every= s (default 20)
+    while the TV does not answer. After a hard power cut the TV ignores the packet for a while
+    (2026-12-21: not after 60 s, but after about 4 min), so a single /wake is not enough.
+    Default wait: 300 s with wake, 120 s without."""
     host = cfg["tv"]["host"]
-    wait = float(query.get("wait", 120))
+    c = cfg.get("control", {})
+    wake = _flag(query.get("wake", "0"))
+    if wake and not c.get("mac"):
+        return False, "?wake=1 needs control.mac in config.toml"
+    wait = float(query.get("wait", 300 if wake else 120))
+    every = max(5.0, float(query.get("wake_every", 20)))
     t0 = time.monotonic()
+    sent = {"n": 0, "at": None}
+
+    def wake_if_due():
+        if wake and (sent["at"] is None or time.monotonic() - sent["at"] >= every):
+            send_wol(c["mac"], c.get("broadcast", "255.255.255.255"))
+            sent["n"] += 1
+            sent["at"] = time.monotonic()
+
+    def wol_note():
+        return f", {sent['n']} wake packet(s)" if wake else ""
+
     while not tv_reachable(host):
+        wake_if_due()
         if time.monotonic() - t0 > wait:
-            return False, f"TV not reachable within {wait:g} s (still off? Wake-on-LAN sent?)"
+            hint = "" if wake else " (still off? Wake-on-LAN sent? try ?wake=1)"
+            return False, f"TV not reachable within {wait:g} s{wol_note()}{hint}"
         time.sleep(3)
     last = "no answer"
     while True:
@@ -772,14 +799,15 @@ def control_artmode(cfg, query):
             if mode == "on":
                 RUNTIME["paused_until"] = None
                 RUNTIME["soon"] = _now() + timedelta(seconds=10)
-                return True, f"Art Mode on (after {time.monotonic() - t0:.0f} s)"
+                return True, f"Art Mode on (after {time.monotonic() - t0:.0f} s{wol_note()})"
             last = f"art mode is {mode!r}"
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
+            wake_if_due()  # the port answered but the TV does not (yet): keep waking it
         finally:
             tv.close()
         if time.monotonic() - t0 > wait:
-            return False, f"Art Mode not confirmed within {wait:g} s ({last})"
+            return False, f"Art Mode not confirmed within {wait:g} s ({last}{wol_note()})"
         time.sleep(5)
 
 

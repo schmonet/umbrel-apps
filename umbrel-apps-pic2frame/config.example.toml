@@ -81,6 +81,8 @@ boot_grace_minutes = 3     # after the TV comes back, wait this long before chan
 # HTTP POST on the status port (no login - anyone in the home network can send them):
 #   /wake                 Wake-on-LAN packet to the TV (needs mac; TV setting "Power On with Mobile")
 #   /artmode[?wait=120]   wait until the TV answers, then switch it to Art Mode
+#   /artmode?wake=1       same, but also send Wake-on-LAN every 20 s while the TV does not
+#                         answer (needs mac; default wait 300 s) - use this after a power cut
 #   /standby[?hold=3]     pause the service (pause_minutes), then send the TV's power key
 # Example: curl -X POST http://192.168.178.2:8770/artmode
 enabled = false
